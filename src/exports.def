@@ -1,0 +1,6 @@
+LIBRARY Cricket07FieldingFixes
+EXPORTS
+    InitializeASI
+    GetFieldingFixesStatus
+    GetFieldingFixesReactionDelayMs
+    GetFieldingFixesArmStrengthDivisor
