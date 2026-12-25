@@ -4,3 +4,6 @@ EXPORTS
     GetFieldingFixesStatus
     GetFieldingFixesReactionDelayMs
     GetFieldingFixesArmStrengthDivisor
+    GetFieldingFixesApiVersion
+    GetFieldingFixesLbwFixEnabled
+    FF_EvaluateLbw

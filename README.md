@@ -45,6 +45,8 @@ To uninstall, close the game and remove the ASI and INI.
 
 The plugin targets the stock 32-bit Windows `Cricket07.exe`. At startup it checks the executable layout and the original bytes at the sites required by the selected options. A different executable or an overlapping hook can cause the compatibility check to fail. The plugin applies its changes in memory. The game executable and data files stay intact on disk.
 
+A few call sites are shared with other plugins, such as Cricket 07 Reborn's `RebornCore.asi`: the LBW tracking call and both umpire rolls, the two stump-contact tests, the ball-clock tick (early byes), the bounce response (uneven bounce) and the player draw (camera transparency). If another plugin's code already owns one of these calls, Fielding Fixes installs its hook in front and calls that plugin instead of the game function, so both work whatever the load order. The log has one `CHAINED` line per such site, naming the other module. Any other unexpected bytes still stop the installation and leave the game unchanged.
+
 The reference stock executable has SHA-256 `d776dba0cc506b968f7d228e036cf42aeb4abe45a8d1ad0d7226cdebf91553a2`. To compare your copy, run this from the game folder.
 
 ```powershell
@@ -71,7 +73,45 @@ The script writes `dist\Cricket07FieldingFixes.asi` and copies the release INI i
 .\build.ps1 -GameDirectory 'C:\Games\Cricket07'
 ```
 
-The fixtures use a private in-memory copy of the executable and exercise the plugin without starting a match. They cover the default fixture configuration, disabled LBW, and selective fielder reactions. The game executable and ASI loader are separate prerequisites for playing.
+Without Zig, an llvm-mingw `i686-w64-mingw32-clang.exe` also works.
+
+```powershell
+.\build.ps1 -Clang 'C:\Tools\llvm-mingw\bin\i686-w64-mingw32-clang.exe' -GameDirectory 'C:\Games\Cricket07'
+```
+
+The fixtures use a private in-memory copy of the executable and exercise the plugin without starting a match. They cover the default fixture configuration, disabled LBW, selective fielder reactions, calls already hooked by another plugin's module, and refusal of unknown bytes. The game executable and ASI loader are separate prerequisites for playing.
+
+## For other plugins
+
+The ASI exports a small, versioned C API. Find it with `GetModuleHandleW(L"Cricket07FieldingFixes.asi")` and `GetProcAddress`.
+
+| Export | Signature | Returns |
+| --- | --- | --- |
+| `GetFieldingFixesApiVersion` | `DWORD __cdecl (void)` | `1` for this layout. |
+| `GetFieldingFixesStatus` | `LONG __cdecl (void)` | `1` installed, `-1` refused, `0` not yet initialised. |
+| `GetFieldingFixesLbwFixEnabled` | `BOOL __cdecl (void)` | Nonzero when the LBW decision fix is installed and active. |
+| `FF_EvaluateLbw` | `int __cdecl (void *path, const float *impact, FF_LbwEvaluation *out)` | `1` when `*out` was filled, `0` otherwise. |
+
+`FF_EvaluateLbw` gives the LBW geometry the Fielding Fixes umpire uses, for example for a ball-tracking review. Pass the same `path` and `impact` the game passes to its tracker `0x5D2C90` at `0x552A7D` (its first and fourth arguments). It runs the same tracker call and stump-contact passes as the umpire hook, but draws no random number and changes no match state. It always calls the game's tracker directly, never another plugin's hook at `0x552A7D`, so it is safe to call from inside such a hook. It returns `0` when the LBW fix is off, `out->size` is too small, or the line data is unavailable.
+
+Set `out->size` before the call. Fields are only ever appended, so a newer caller may pass a larger structure: its size and tail are left untouched.
+
+```c
+typedef struct FF_LbwEvaluation {   /* all fields 4 bytes; offsets in hex */
+    uint32_t size;          /* 00 in: sizeof(FF_LbwEvaluation) as the caller knows it (48 for v1) */
+    uint32_t api_version;   /* 04 out: 1 */
+    int32_t  contact_pass;  /* 08 0 none, 1 centre line (0 m ball), 2 only the 0.04 m ball */
+    int32_t  pitching_ok;   /* 0C pitched at or beyond -0.11 m, signed toward off */
+    int32_t  impact_ok;     /* 10 impact within +/-0.11 m (before the leave waiver) */
+    int32_t  leaving;       /* 14 no shot offered: the impact line is waived */
+    int32_t  lines_ok;      /* 18 pitching_ok && (impact_ok || leaving) */
+    int32_t  bowling_end;   /* 1C +1 or -1 */
+    int32_t  left_handed;   /* 20 1 for a left-handed striker */
+    float    pitch_x;       /* 24 world x of the pitching point */
+    float    impact_x;      /* 28 world x of the pad impact */
+    float    chance;        /* 2C out probability the umpire would use */
+} FF_LbwEvaluation;
+```
 
 ## INI reference
 
