@@ -1,4 +1,5 @@
 #include "../src/fielding.h"
+#include "foreign_hook.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +24,16 @@ done: free(disk);fclose(f);return mapped;
 }
 static char bye_wicket_log[440], bye_scoring_log[160];
 static unsigned bye_wicket_log_count;
+static char lbw_log[320], chained_log[4096], refused_log[200];
+static unsigned chained_log_count;
 static void quiet(const char *s) {
+    if (!strncmp(s,"LBW: ",5)) snprintf(lbw_log,sizeof(lbw_log),"%s",s);
+    if (!strncmp(s,"CHAINED: ",9)) {
+        const size_t used=strlen(chained_log);
+        ++chained_log_count;
+        if (strstr(s,"already hooked by foreign_hook.dll")) snprintf(chained_log+used,sizeof(chained_log)-used,"%s\n",s);
+    }
+    if (strstr(s,"NOT APPLIED: incompatible")) snprintf(refused_log,sizeof(refused_log),"%s",s);
     if (strstr(s,"Early byes wicket:")) {
         ++bye_wicket_log_count;
         snprintf(bye_wicket_log,sizeof(bye_wicket_log),"%s",s);
@@ -842,10 +852,307 @@ static void test_early_byes(BYTE *image,const BYTE *before,BOOL enabled) {
     }
 }
 
+/* LBW fixture: the tracker 5D2C90 is modelled by a stub that calls the two
+ * installed stump-contact sites, whose capsule test 44B520 hits when the
+ * scoped ball radius reaches lbw_need. The singletons supply line data. */
+typedef int (__attribute__((cdecl)) *LbwCall)(void *,float,float,const float *);
+typedef int (__attribute__((cdecl)) *CapsuleCall)(const float *,const float *);
+static BYTE lbw_manager[0x80], lbw_bowler[0x300], lbw_delivery[0x48];
+static BYTE lbw_batting[0xc0], lbw_actor[0xc78], lbw_settings[0x1c8];
+static uint32_t lbw_descriptor[8];
+static float lbw_need=1.0f, lbw_track_first, lbw_track_second;
+static unsigned lbw_track_calls;
+static CapsuleCall lbw_first_site, lbw_second_site;
+static BYTE *lbw_manager_stub(void) { return lbw_manager; }
+static BYTE *lbw_batting_stub(void) { return lbw_batting; }
+static BYTE *lbw_settings_stub(void) { return lbw_settings; }
+static int lbw_capsule_stub(const float *stump,const float *ball) {
+    (void)stump;
+    return ball[0]>=lbw_need;
+}
+static int lbw_track_stub(void *path,float first,float second,const float *impact) {
+    const float stump[8]={.02f}, ball[8]={.03f,0,0,.5f,10.0f,0,0,-1.0f};
+    (void)path; (void)impact;
+    ++lbw_track_calls;
+    lbw_track_first=first;
+    lbw_track_second=second;
+    if (lbw_first_site(stump,ball)) return 2;
+    return lbw_second_site(stump,ball)?1:0;
+}
+
+static void setup_lbw_world(BYTE *image) {
+    stub_native(image+0x1a4ac0,lbw_manager_stub);
+    stub_native(image+0x15e290,lbw_batting_stub);
+    stub_native(image+0x00bad0,lbw_settings_stub);
+    stub_native(image+0x1d2c90,lbw_track_stub);
+    stub_native(image+0x04b520,lbw_capsule_stub);
+    lbw_first_site=(CapsuleCall)call_target(image+0x1d2f1d);
+    lbw_second_site=(CapsuleCall)call_target(image+0x1d306d);
+    *(BYTE **)(lbw_manager+0x78)=lbw_bowler;
+    *(BYTE **)(lbw_bowler+0x2f8)=lbw_delivery;
+    *(BYTE **)(lbw_batting+0xb8)=lbw_actor;
+}
+
+static void set_lbw_delivery(float pitch_x,int end,int left,int leaving) {
+    *(float *)(lbw_delivery+0x40)=pitch_x;
+    lbw_settings[0x1c2]=(BYTE)(int8_t)end;
+    lbw_actor[0x2cc]=(BYTE)left;
+    lbw_descriptor[7]=leaving?0x1000u:0x20u;
+    *(uint32_t *)(lbw_actor+0xc70)=(uint32_t)(uintptr_t)lbw_descriptor;
+}
+
+/* FF_EvaluateLbw must report exactly the contact pass and line results that
+ * the umpire hook acts on, for every combination the hook distinguishes. */
+static void test_lbw_evaluation(BYTE *image) {
+    const float needs[]={0.0f,.04f,1.0f}, pitches[]={0.0f,-.12f,.3f}, impacts[]={.05f,-.2f};
+    LbwCall hook=(LbwCall)call_target(image+0x152a7d);
+    unsigned cases=0, agree=0;
+    int path=0;
+    setup_lbw_world(image);
+    check(FF_LbwFixEnabled(),"LBW fix reports enabled after install");
+    for (unsigned n=0;n<3;++n) for (unsigned p=0;p<3;++p) for (unsigned m=0;m<2;++m)
+    for (int end=-1;end<=1;end+=2) for (int left=0;left<=1;++left) for (int leave=0;leave<=1;++leave) {
+        const unsigned pass=n==0?1:n==1?2:0;
+        const float sign=(float)end*(left?-1.0f:1.0f);
+        const int pitching=pitches[p]*sign>=-.11f, impact_ok=fabsf(impacts[m])<=.11f;
+        const int lines=pitching&&(leave||impact_ok);
+        const float impact[3]={impacts[m],.4f,9.0f};
+        FF_LbwEvaluation e={.size=sizeof(e)};
+        char expect[96];
+        lbw_need=needs[n];
+        set_lbw_delivery(pitches[p],end,left,leave);
+        const unsigned tracks=lbw_track_calls;
+        const int ok=FF_EvaluateLbw(&path,impact,&e);
+        const int evaluated=ok && e.size==sizeof(e) && e.api_version==FF_API_VERSION &&
+            e.contact_pass==(int32_t)pass && e.pitching_ok==pitching && e.impact_ok==impact_ok &&
+            e.leaving==leave && e.lines_ok==lines && e.bowling_end==end && e.left_handed==left &&
+            e.pitch_x==pitches[p] && e.impact_x==impacts[m] &&
+            e.chance==FF_LbwChance(pass,lines) && lines==FF_LbwLineEligible(pitches[p],impacts[m],end,(unsigned)left,leave) &&
+            lbw_track_calls==tracks+1 && lbw_track_first==.11f && lbw_track_second==.11f;
+        lbw_log[0]=0;
+        const int result=hook(&path,.03f,.08f,impact);
+        int hooked;
+        if (!pass) hooked=result==0 && strstr(lbw_log,"neither radius contacts a stump");
+        else {
+            snprintf(expect,sizeof(expect),"pass=%s, pitch-x=%.4f, impact-x=%.4f, end=%d, left=%d, leave=%d, lines=%s, p=%.3f,",
+                     pass==1?"normal/r0":"wide/r0.04",e.pitch_x,e.impact_x,end,left,leave,
+                     e.lines_ok?"accepted":"rejected",e.chance);
+            hooked=(result==1||result==2) && strstr(lbw_log,expect);
+        }
+        ++cases;
+        if (evaluated && hooked && lbw_track_calls==tracks+2) ++agree;
+        else if (agree+1==cases)
+            fprintf(stderr,"LBW case need=%.2f pitch=%.2f impact=%.2f end=%d left=%d leave=%d: "
+                    "ok=%d pass=%d pitch=%d impact=%d lines=%d chance=%.3f tracks=%u; hook=%d log=%s\n",
+                    needs[n],pitches[p],impacts[m],end,left,leave,ok,(int)e.contact_pass,
+                    (int)e.pitching_ok,(int)e.impact_ok,(int)e.lines_ok,e.chance,
+                    lbw_track_calls-tracks,result,lbw_log);
+    }
+    check(cases==144 && agree==cases,"FF_EvaluateLbw agrees with the hook's contact pass, lines and chance");
+    FF_LbwEvaluation small={.size=sizeof(small)-4};
+    const float impact[3]={0};
+    check(!FF_EvaluateLbw(&path,impact,&small) && small.size==sizeof(small)-4,
+          "FF_EvaluateLbw refuses a caller structure that is too small");
+    check(!FF_EvaluateLbw(&path,impact,NULL),"FF_EvaluateLbw refuses a null result");
+    FF_LbwEvaluation larger[2]={{.size=2*sizeof(FF_LbwEvaluation)}};
+    larger[1].size=0xa5a5a5a5u;
+    lbw_need=0.0f;
+    check(FF_EvaluateLbw(&path,impact,larger) && larger[0].size==2*sizeof(FF_LbwEvaluation) &&
+          larger[1].size==0xa5a5a5a5u,"a newer caller's larger structure keeps its size and tail");
+}
+
+static void *foreign_state_placeholder;
+
+static void put_test_call(BYTE *at,const void *target) {
+    const uint32_t delta=(uint32_t)((uintptr_t)target-(uintptr_t)(at+5));
+    at[0]=0xe8;
+    memcpy(at+1,&delta,4);
+}
+
+static void test_foreign_classifier(BYTE *image,size_t size,HMODULE foreign,void *foreign_target) {
+    BYTE site[5];
+    HMODULE owner=NULL;
+    put_test_call(site,foreign_target);
+    check(FF_ForeignCallTarget(site,image,size,&owner)==foreign_target && owner==foreign,
+          "a call into another module's code is recognised as chainable");
+    site[0]=0xe9;
+    check(!FF_ForeignCallTarget(site,image,size,&owner) && !owner,"a jump is never chainable");
+    BYTE *anonymous=VirtualAlloc(NULL,16,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);
+    check(anonymous!=NULL,"anonymous executable memory for the classifier");
+    if (anonymous) {
+        put_test_call(site,anonymous);
+        check(!FF_ForeignCallTarget(site,image,size,&owner),
+              "a call into executable memory outside any module is not chainable");
+        VirtualFree(anonymous,0,MEM_RELEASE);
+    }
+    put_test_call(site,image+0x196a10);
+    check(!FF_ForeignCallTarget(site,image,size,&owner),"a call inside the game image is not chainable");
+    put_test_call(site,(const void *)test_foreign_classifier);
+    check(!FF_ForeignCallTarget(site,image,size,&owner),"a call into this plugin itself is not chainable");
+    put_test_call(site,(const void *)foreign_state_placeholder);
+    check(!FF_ForeignCallTarget(site,image,size,&owner),"a call into another module's data is not chainable");
+}
+
+static void make_config(FF_Config *c,int full);
+
+/* Another plugin hooked the shared calls first: FieldingFixes must install
+ * over them and reach the other plugin instead of the native target. */
+static int run_chained(const char *exe,const char *dll_path) {
+    size_t size=0;
+    BYTE *image=map_file(exe,&size), *before;
+    FF_Config c;
+    check(image!=NULL,"mapped stock executable");
+    if (!image) return 1;
+    before=malloc(size);
+    HMODULE dll=LoadLibraryA(dll_path);
+    ForeignStateFn get_state=dll?(ForeignStateFn)(void *)GetProcAddress(dll,"foreign_state"):NULL;
+    ForeignHookFn get_hook=dll?(ForeignHookFn)(void *)GetProcAddress(dll,"foreign_hook"):NULL;
+    check(before&&get_state&&get_hook,"load the foreign plugin fixture");
+    if (!before||!get_state||!get_hook) return 1;
+    ForeignState *state=get_state();
+    foreign_state_placeholder=(void *)state;
+    const struct { uint32_t rva; int which; } sites[]={
+        {0x01885e,FOREIGN_SCORE_TICK},{0x147727,FOREIGN_GROUND_RESPONSE},{0x0027af,FOREIGN_PLAYER_DRAW},
+        {0x152a7d,FOREIGN_TRACK},{0x152a98,FOREIGN_ROLL},{0x152b06,FOREIGN_ROLL},{0x1d2f1d,FOREIGN_CONTACT}
+    };
+    const unsigned site_count=sizeof(sites)/sizeof(sites[0]);
+    for (unsigned i=0;i<site_count;++i) put_test_call(image+sites[i].rva,get_hook(sites[i].which));
+    memcpy(before,image,size);
+    test_foreign_classifier(image,size,dll,get_hook(FOREIGN_SCORE_TICK));
+    make_config(&c,1);
+    c.log_lbw_decisions=TRUE;
+    check(FF_Install(image,&c,quiet),"install over another plugin's call hooks");
+    unsigned named=0;
+    for (unsigned i=0;i<site_count;++i) {
+        char rva[32];
+        snprintf(rva,sizeof(rva),"RVA 0x%08lx is",(unsigned long)sites[i].rva);
+        named+=strstr(chained_log,rva)!=NULL;
+    }
+    check(chained_log_count==site_count && named==site_count,
+          "one CHAINED line per chained site names the other module");
+    unsigned hooked=0;
+    for (unsigned i=0;i<site_count;++i)
+        hooked+=image[sites[i].rva]==0xe8 && call_target(image+sites[i].rva)!=get_hook(sites[i].which) &&
+                memcmp(image+sites[i].rva,before+sites[i].rva,5)!=0;
+    check(hooked==site_count,"every chained site now enters FieldingFixes first");
+    check(memcmp(image+0x1d306d,before+0x1d306d,5)!=0,"the unhooked second stump-contact call is still patched");
+
+    ((void (*)(void))call_target(image+0x01885e))();
+    check(state->calls[FOREIGN_SCORE_TICK]==1,"the ball-clock tick reaches the other plugin");
+    BYTE ball[0x2e4]={0};
+    ((void (*)(void *,void *,float))call_target(image+0x147727))(ball,NULL,.25f);
+    check(state->calls[FOREIGN_GROUND_RESPONSE]==1 && state->pointer[FOREIGN_GROUND_RESPONSE]==ball &&
+          state->value[FOREIGN_GROUND_RESPONSE]==.25f,"the bounce response reaches the other plugin with its arguments");
+    int renderer=0, pose=0;
+    ((PlayerDraw)call_target(image+0x0027af))(&renderer,NULL,NULL,NULL,.5f,&pose,NULL,0,0);
+    check(state->calls[FOREIGN_PLAYER_DRAW]==1 && state->pointer[FOREIGN_PLAYER_DRAW]==&renderer &&
+          state->value[FOREIGN_PLAYER_DRAW]==.5f,"the player draw reaches the other plugin with its arguments");
+
+    int path=0;
+    const float impact[3]={0,.4f,9.0f}, stump[8]={.02f}, capsule[8]={.03f};
+    setup_lbw_world(image);
+    set_lbw_delivery(0,1,0,0);
+    lbw_need=1.0f;
+    check(((LbwCall)call_target(image+0x152a7d))(&path,.03f,.08f,impact)==0 &&
+          state->calls[FOREIGN_TRACK]==1 && state->pointer[FOREIGN_TRACK]==&path &&
+          state->value[FOREIGN_TRACK]==.11f && state->second_radius==.11f,
+          "the LBW hook calls the other plugin's tracker with the 0.11 radii and ignores its result");
+    check(((int (*)(float))call_target(image+0x152a98))(.015f)==1 && state->value[FOREIGN_ROLL]==.015f &&
+          ((int (*)(float))call_target(image+0x152b06))(.05f)==1 && state->value[FOREIGN_ROLL]==.05f &&
+          state->calls[FOREIGN_ROLL]==2,"both umpire rolls reach the other plugin and return its answer");
+    check(((CapsuleCall)call_target(image+0x1d2f1d))(stump,capsule)==0 &&
+          state->calls[FOREIGN_CONTACT]==1 && state->pointer[FOREIGN_CONTACT]==capsule,
+          "outside an LBW evaluation the stump contact passes the caller's capsule through");
+
+    FF_LbwEvaluation e={.size=sizeof(e)};
+    lbw_need=.04f;
+    check(FF_EvaluateLbw(&path,impact,&e) && e.contact_pass==2 && e.lines_ok &&
+          state->calls[FOREIGN_TRACK]==1 && lbw_track_calls==1 &&
+          state->calls[FOREIGN_CONTACT]==2 && state->pointer[FOREIGN_CONTACT]!=capsule,
+          "FF_EvaluateLbw uses the native tracker, never the other plugin's LBW hook, and chains the scoped contacts");
+    printf("FieldingFixes chained fixture: %u checks, %u failures. No live game executed.\n",checks,failures);
+    free(before); VirtualFree(image,0,MEM_RELEASE);
+    return failures?1:0;
+}
+
+/* A shared call site with bytes or a target no plugin module owns still
+ * refuses the whole installation and leaves every byte as it was. */
+static int run_refuse(const char *exe,const char *variant) {
+    size_t size=0;
+    BYTE *image=map_file(exe,&size), *before, *anonymous=NULL;
+    FF_Config c;
+    check(image!=NULL,"mapped stock executable");
+    if (!image) return 1;
+    if (!strcmp(variant,"anon")) {
+        anonymous=VirtualAlloc(NULL,16,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);
+        check(anonymous!=NULL,"anonymous executable memory");
+        if (!anonymous) return 1;
+        anonymous[0]=0xc3;
+        put_test_call(image+0x01885e,anonymous);
+    } else memcpy(image+0x01885e,"\x0f\x0b\x90\x90\x90",5);
+    before=malloc(size);
+    if (!before) return 1;
+    memcpy(before,image,size);
+    make_config(&c,1);
+    check(!FF_Install(image,&c,quiet) && FF_Status()==-1,"an unknown site refuses the installation");
+    check(strstr(refused_log,"RVA 0x0001885e")!=NULL && !chained_log_count,"the refusal names the site and chains nothing");
+    check(!memcmp(image,before,size),"a refused installation changes no byte");
+    FF_LbwEvaluation e={.size=sizeof(e)};
+    const float impact[3]={0};
+    check(!FF_EvaluateLbw(image,impact,&e) && !FF_LbwFixEnabled(),"no LBW evaluation after a refusal");
+    printf("FieldingFixes refusal fixture (%s): %u checks, %u failures. No live game executed.\n",
+           variant,checks,failures);
+    free(before); VirtualFree(image,0,MEM_RELEASE);
+    if (anonymous) VirtualFree(anonymous,0,MEM_RELEASE);
+    return failures?1:0;
+}
+
+static void make_config(FF_Config *c,int full) {
+    memset(c,0,sizeof(*c));
+    c->reaction_enabled=TRUE;c->reaction_delay_ms=200;c->exceptional_agility_fix=TRUE;
+    c->raw_agility_threshold_fix=TRUE;c->accuracy_offset_fix=TRUE;c->collision_accuracy_offset_fix=TRUE;
+    c->automatic_ground_dives_enabled=TRUE;c->automatic_ground_dive_chance=.5f;
+    c->automatic_ground_dive_reach=3.25f;c->automatic_ground_dive_minimum_agility=70;
+    c->spectacular_catches_enabled=TRUE;c->spectacular_catch_weight=2.0f;
+    c->missed_effort_thresholds_enabled=TRUE;c->missed_dive_minimum_agility=70;
+    c->missed_slide_minimum_agility=75;
+    c->arm_strength_divisor_enabled=TRUE;c->arm_strength_divisor=5;
+    c->uneven_bounce_enabled=TRUE;c->uneven_bounce_probability=.2f;c->uneven_bounce_minimum_horizontal_speed=5.0f;
+    c->uneven_bounce_horizontal_speed_fraction=.2f;
+    c->batsman_speed_enabled=TRUE;c->batsman_speed_base=.525f;c->batsman_speed_divisor=200;
+    c->lbw_decision_fix=full;
+    c->outfield_ordinary_catch_add=full?-5:17;
+    c->outfield_exceptional_catch_add=full?-30:-12;
+    c->close_ordinary_catch_add=full?5:-6;
+    c->close_diving_catch_add=full?-25:4;
+    c->disable_outfield_40m_bypass=full;
+    c->disable_ordinary_keeper_bypass=full;
+    c->invert_high_catch_bonus=full;
+    c->early_byes_enabled=full;
+    c->bye_window_ms=750.0f;
+    c->bye_hard_limit_ms=1500.0f;
+    if (full) {
+        c->keeper_positions[0]=(FF_KeeperPosition){.98f,.42f};
+        c->keeper_positions[1]=(FF_KeeperPosition){5.98f,.52f};
+        c->keeper_positions[2]=(FF_KeeperPosition){9.48f,.52f};
+        c->batter_transparency=40;
+        c->keeper_transparency=65;
+    } else {
+        c->keeper_positions[0]=(FF_KeeperPosition){1.4f,-.35f};
+        c->keeper_positions[1]=(FF_KeeperPosition){4.0f,0};
+        c->keeper_positions[2]=(FF_KeeperPosition){8.2f,.8f};
+        c->batter_transparency=0;
+        c->keeper_transparency=100;
+    }
+}
+
 int main(int argc,char **argv) {
     BYTE *image,*before; size_t size=0; FF_Config c={0};
     HMODULE plugin; void (*initialize)(void); LONG (*status)(void);
-    if(argc!=3 && argc!=4) return 2;
+    if(argc<3 || argc>5) return 2;
+    if(argc>=4 && !strcmp(argv[3],"chained")) return argc==5?run_chained(argv[2],argv[4]):2;
+    if(argc>=4 && !strcmp(argv[3],"refuse")) return run_refuse(argv[2],argc==5?argv[4]:"bytes");
+    if(argc==5) return 2;
     check(FF_LbwLineEligible(-.11f,-.11f,1,0,0),"LBW pitching and legside impact limits inclusive");
     check(FF_LbwLineEligible(.25f,.11f,1,0,0),"LBW may pitch outside off and hit on the offside limit");
     check(!FF_LbwLineEligible(-.11001f,0,1,0,0),"LBW rejects pitching beyond legside limit");
@@ -897,41 +1204,8 @@ int main(int argc,char **argv) {
     check(fabsf(FF_UnevenBounceVelocity(.05f,3.0f,4.0f,.2f)-1.05f)<.00001f,"uneven bounce adds 20 percent of horizontal speed");
     image=map_file(argv[2],&size);check(image!=NULL,"mapped stock executable");if(!image)return 1;
     before=malloc(size);check(before!=NULL,"snapshot allocation");if(!before)return 1;memcpy(before,image,size);
-    c.reaction_enabled=TRUE;c.reaction_delay_ms=200;c.exceptional_agility_fix=TRUE;
-    c.raw_agility_threshold_fix=TRUE;c.accuracy_offset_fix=TRUE;c.collision_accuracy_offset_fix=TRUE;
-    c.automatic_ground_dives_enabled=TRUE;c.automatic_ground_dive_chance=.5f;
-    c.automatic_ground_dive_reach=3.25f;c.automatic_ground_dive_minimum_agility=70;
-    c.spectacular_catches_enabled=TRUE;c.spectacular_catch_weight=2.0f;
-    c.missed_effort_thresholds_enabled=TRUE;c.missed_dive_minimum_agility=70;
-    c.missed_slide_minimum_agility=75;
-    c.arm_strength_divisor_enabled=TRUE;c.arm_strength_divisor=5;
-    c.uneven_bounce_enabled=TRUE;c.uneven_bounce_probability=.2f;c.uneven_bounce_minimum_horizontal_speed=5.0f;
-    c.uneven_bounce_horizontal_speed_fraction=.2f;
-    c.batsman_speed_enabled=TRUE;c.batsman_speed_base=.525f;c.batsman_speed_divisor=200;
-    c.lbw_decision_fix=argc==3;
-    c.outfield_ordinary_catch_add=argc==3?-5:17;
-    c.outfield_exceptional_catch_add=argc==3?-30:-12;
-    c.close_ordinary_catch_add=argc==3?5:-6;
-    c.close_diving_catch_add=argc==3?-25:4;
-    c.disable_outfield_40m_bypass=argc==3;
-    c.disable_ordinary_keeper_bypass=argc==3;
-    c.invert_high_catch_bonus=argc==3;
-    c.early_byes_enabled=argc==3;
-    c.bye_window_ms=750.0f;
-    c.bye_hard_limit_ms=1500.0f;
-    if (argc==3) {
-        c.keeper_positions[0]=(FF_KeeperPosition){.98f,.42f};
-        c.keeper_positions[1]=(FF_KeeperPosition){5.98f,.52f};
-        c.keeper_positions[2]=(FF_KeeperPosition){9.48f,.52f};
-        c.batter_transparency=40;
-        c.keeper_transparency=65;
-    } else {
-        c.keeper_positions[0]=(FF_KeeperPosition){1.4f,-.35f};
-        c.keeper_positions[1]=(FF_KeeperPosition){4.0f,0};
-        c.keeper_positions[2]=(FF_KeeperPosition){8.2f,.8f};
-        c.batter_transparency=0;
-        c.keeper_transparency=100;
-    }
+    make_config(&c,argc==3);
+    c.log_lbw_decisions=TRUE;
     check(FF_Install(image,&c,quiet),"install all selected fixes in a private mapped image");
     const uint32_t lbw_calls[]={0x152a7du,0x1d2f1du,0x1d306du,0x152a98u,0x152b06u};
     for(unsigned i=0;i<5;++i)
@@ -992,12 +1266,31 @@ int main(int argc,char **argv) {
     test_camera_transparency(image,before,argc!=3);
     test_catching(image,before,&c);
     test_early_byes(image,before,c.early_byes_enabled);
+    if (c.lbw_decision_fix) test_lbw_evaluation(image);
+    else {
+        FF_LbwEvaluation e={.size=sizeof(e)};
+        const float impact[3]={0};
+        check(!FF_LbwFixEnabled() && !FF_EvaluateLbw(image,impact,&e) && e.size==sizeof(e) &&
+              e.api_version==FF_API_VERSION && !e.contact_pass,
+              "FF_EvaluateLbw returns 0 when the LBW fix is off");
+    }
     plugin=LoadLibraryA(argv[1]);check(plugin!=NULL,"load compiled ASI");
     if(plugin) {
         initialize=(void (*)(void))GetProcAddress(plugin,"InitializeASI");
         status=(LONG (*)(void))GetProcAddress(plugin,"GetFieldingFixesStatus");
         check(initialize&&status,"ASI exports loader entry and status");
+        DWORD (*api_version)(void)=(DWORD (*)(void))(void *)GetProcAddress(plugin,"GetFieldingFixesApiVersion");
+        BOOL (*lbw_enabled)(void)=(BOOL (*)(void))(void *)GetProcAddress(plugin,"GetFieldingFixesLbwFixEnabled");
+        int (*evaluate)(void *,const float *,FF_LbwEvaluation *)=
+            (int (*)(void *,const float *,FF_LbwEvaluation *))(void *)GetProcAddress(plugin,"FF_EvaluateLbw");
+        check(api_version&&lbw_enabled&&evaluate&&api_version()==FF_API_VERSION,
+              "ASI exports the versioned LBW API by its documented names");
         if(initialize&&status) { initialize(); initialize(); check(status()==-1,"incompatible non-game host rejects safely and idempotently"); }
+        if(lbw_enabled&&evaluate) {
+            FF_LbwEvaluation e={.size=sizeof(e)};
+            const float impact[3]={0};
+            check(!lbw_enabled()&&!evaluate(image,impact,&e),"a rejected host reports no LBW evaluation");
+        }
         FreeLibrary(plugin);
     }
     printf("FieldingFixes native fixture: %u checks, %u failures. No live game executed.\n",checks,failures);

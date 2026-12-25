@@ -82,6 +82,12 @@ typedef struct FF_Patch {
     BYTE replacement[64];
     size_t size;
     DWORD protection;
+    /* Chainable E8 call sites only: the hook calls *through instead of the
+     * native target. If another plugin's module already owns the call, the
+     * installer stores that target here and hooks over it. */
+    void **through;
+    void *chained;
+    HMODULE chained_owner;
 } FF_Patch;
 
 static BYTE *ff_image;
@@ -97,7 +103,7 @@ static float ff_uneven_fraction;
 static FF_Accuracy ff_accuracy_original;
 static void *ff_accuracy_trampoline;
 static FF_Contact ff_contact_original;
-static FF_GroundResponse ff_ground_response_original;
+static void *ff_ground_response_through;
 static FF_ActionEligibility ff_action_eligibility_original;
 static FF_ActionReach ff_action_reach_original;
 static FF_CandidateAppend ff_candidate_append_original;
@@ -181,6 +187,17 @@ void *ff_bye_score_runs;
 const int ff_accuracy_offset_base = 150;
 float ff_two_hundred = 200.0f;
 static DWORD ff_lbw_tls = TLS_OUT_OF_INDEXES;
+/* "Through" targets of the call sites another plugin (Cricket 07 Reborn) may
+ * hook as well. Each starts at the native target (NULL for the two LBW rolls,
+ * which FieldingFixes replaces outright) and becomes the other plugin's hook
+ * when the installer chains over it. */
+static void *ff_lbw_track_through;
+static void *ff_lbw_first_contact_through;
+static void *ff_lbw_second_contact_through;
+static void *ff_lbw_bad_line_roll_through;
+static void *ff_lbw_clear_roll_through;
+static void *ff_bye_score_tick_through;
+static void *ff_player_draw_through;
 volatile unsigned ff_arm_strength_divisor = 5;
 
 static void say(const char *line) { if (ff_log) ff_log(line); }
@@ -658,7 +675,7 @@ static BOOL bye_scoring_must_wait(void) {
 static void bye_scoring_tick(void) {
     bye_update();
     if (bye_scoring_must_wait()) return;
-    ((void (*)(void))(ff_image+RVA(0x00596a10u)))();
+    ((void (*)(void))ff_bye_score_tick_through)();
     if (!ff_bye.logged_wickets || ff_bye.score_logged || !bye_same_delivery()) return;
     const BYTE *state=((FF_NativeSingleton)(ff_image+RVA(0x00595360u)))();
     const BYTE *match=bye_match();
@@ -823,8 +840,8 @@ static void __attribute__((thiscall)) player_draw(void *renderer, void *view, co
             return; /* Suppress the blended draw and its depth pass. */
         }
     }
-    ((FF_PlayerDraw)(ff_image+RVA(VA_PLAYER_DRAW)))(renderer,view,model,transform,step,
-                                                 pose_source,position,translucent,skip_geometry);
+    ((FF_PlayerDraw)ff_player_draw_through)(renderer,view,model,transform,step,
+                                            pose_source,position,translucent,skip_geometry);
 }
 
 void FF_ApplyPlayerCameraAlpha(BYTE *render_state,const BYTE *model,const void *pose_source) {
@@ -1027,16 +1044,26 @@ typedef struct FF_LbwContext { unsigned contact_pass; } FF_LbwContext;
 typedef int (__attribute__((cdecl)) *FF_LbwNative)(void *,float,float,const float *);
 typedef int (__attribute__((cdecl)) *FF_CapsuleNative)(const float *,const float *);
 
-int FF_LbwLineEligible(float pitch_x, float impact_x, int end,
-                       unsigned left_handed, int leaving) {
+/* Positive signed x is the offside direction used by native 5D2C90.
+ * Inclusive limits; leaves waive impact limits but never pitching limits.
+ * Returns 0 for invalid input, which also clears both line results. */
+static int lbw_lines(float pitch_x, float impact_x, int end, unsigned left_handed,
+                     int *pitching_ok, int *impact_ok) {
     float sign;
+    *pitching_ok = *impact_ok = 0;
     if (!isfinite(pitch_x) || !isfinite(impact_x) ||
         (end != 1 && end != -1) || left_handed > 1) return 0;
     sign = (float)end * (left_handed ? -1.0f : 1.0f);
-    /* Positive signed x is the offside direction used by native 5D2C90.
-     * Inclusive limits; leaves waive impact limits but never pitching limits. */
-    return pitch_x * sign >= -0.11f &&
-           (leaving || (impact_x >= -0.11f && impact_x <= 0.11f));
+    *pitching_ok = pitch_x * sign >= -0.11f;
+    *impact_ok = impact_x >= -0.11f && impact_x <= 0.11f;
+    return 1;
+}
+
+int FF_LbwLineEligible(float pitch_x, float impact_x, int end,
+                       unsigned left_handed, int leaving) {
+    int pitching_ok, impact_ok;
+    if (!lbw_lines(pitch_x,impact_x,end,left_handed,&pitching_ok,&impact_ok)) return 0;
+    return pitching_ok && (leaving || impact_ok);
 }
 
 float FF_LbwChance(unsigned pass, int lines) {
@@ -1047,7 +1074,8 @@ float FF_LbwChance(unsigned pass, int lines) {
 
 static int lbw_contact(const float *stump, const float *ball, unsigned pass) {
     FF_LbwContext *context = ff_lbw_tls == TLS_OUT_OF_INDEXES ? NULL : TlsGetValue(ff_lbw_tls);
-    FF_CapsuleNative native = (FF_CapsuleNative)(ff_image + RVA(0x0044b520u));
+    FF_CapsuleNative native = (FF_CapsuleNative)(pass == 1 ? ff_lbw_first_contact_through
+                                                           : ff_lbw_second_contact_through);
     float copy[8];
     int hit;
     if (!context) return native(stump,ball);
@@ -1067,58 +1095,112 @@ int __attribute__((cdecl)) FF_LbwSecondContact(const float *stump, const float *
     return lbw_contact(stump,ball,2);
 }
 
-int __attribute__((cdecl)) FF_LbwHook(void *incoming, float native_first_radius,
-                                     float native_second_radius, const float *impact) {
+/* The one LBW evaluation shared by the umpire hook and FF_EvaluateLbw, so the
+ * two can never disagree. track is the tracker call: the hook's through
+ * target, or native 5D2C90 for the export. No random number, no match state. */
+static int lbw_evaluate(FF_LbwNative track, void *incoming, const float *impact,
+                        FF_LbwEvaluation *e) {
     FF_LbwContext context = {0};
     void *previous;
     BYTE *manager, *bowler, *delivery, *batting, *actor, *settings;
     uint32_t descriptor;
-    float pitch_x, chance, draw;
-    int end, leaving, lines;
-    unsigned hand;
-    (void)native_first_radius; (void)native_second_radius;
+    memset(e,0,sizeof(*e));
+    e->size = sizeof(*e);
+    e->api_version = FF_API_VERSION;
+    if (!track || !impact || ff_lbw_tls == TLS_OUT_OF_INDEXES) return 0;
     previous = TlsGetValue(ff_lbw_tls);
-    if (!TlsSetValue(ff_lbw_tls,&context)) { say("LBW: TLS context unavailable; no dismissal awarded."); return 0; }
+    if (!TlsSetValue(ff_lbw_tls,&context)) return 0;
     /* 0.11 also supplies the native line tolerance. The return code is not
      * used: its second pass conflates a near miss with a rejected line.
      * The two scoped collision hooks record which radius actually hit. */
-    ((FF_LbwNative)(ff_image + RVA(0x005d2c90u)))(incoming,0.11f,0.11f,impact);
+    track(incoming,0.11f,0.11f,impact);
     TlsSetValue(ff_lbw_tls,previous);
-    if (!context.contact_pass) {
+    manager = ((FF_NativeSingleton)(ff_image + RVA(0x005a4ac0u)))();
+    bowler = manager ? *(BYTE **)(manager + 0x78) : NULL;
+    delivery = bowler ? *(BYTE **)(bowler + 0x2f8) : NULL;
+    batting = ((FF_NativeSingleton)(ff_image + RVA(0x0055e290u)))();
+    actor = batting ? *(BYTE **)(batting + 0xb8) : NULL;
+    settings = ((FF_NativeSingleton)(ff_image + RVA(0x0040bad0u)))();
+    if (!delivery || !actor || !settings) return 0;
+    e->contact_pass = (int32_t)context.contact_pass;
+    e->pitch_x = *(float *)(delivery + 0x40);
+    e->impact_x = impact[0];
+    e->bowling_end = (int32_t)*(signed char *)(settings + 0x1c2);
+    e->left_handed = actor[0x2cc] != 0;
+    descriptor = *(uint32_t *)(actor + 0xc70);
+    e->leaving = !descriptor || (*(uint32_t *)(uintptr_t)(descriptor + 0x1c) & 0x1000u) != 0;
+    lbw_lines(e->pitch_x,e->impact_x,e->bowling_end,(unsigned)e->left_handed,
+              &e->pitching_ok,&e->impact_ok);
+    e->lines_ok = e->pitching_ok && (e->leaving || e->impact_ok);
+    e->chance = FF_LbwChance(context.contact_pass,e->lines_ok);
+    return 1;
+}
+
+int __attribute__((cdecl)) FF_LbwHook(void *incoming, float native_first_radius,
+                                     float native_second_radius, const float *impact) {
+    FF_LbwEvaluation e;
+    float draw;
+    (void)native_first_radius; (void)native_second_radius;
+    if (!lbw_evaluate((FF_LbwNative)ff_lbw_track_through,incoming,impact,&e)) {
+        say("LBW: evaluation unavailable; no dismissal awarded.");
+        return 0;
+    }
+    if (!e.contact_pass) {
         if (ff_config.log_lbw_decisions) say("LBW: neither radius contacts a stump; p=0; decision=NOT OUT.");
         return 0;
     }
-    manager = ((FF_NativeSingleton)(ff_image + RVA(0x005a4ac0u)))();
-    bowler = *(BYTE **)(manager + 0x78);
-    delivery = *(BYTE **)(bowler + 0x2f8);
-    batting = ((FF_NativeSingleton)(ff_image + RVA(0x0055e290u)))();
-    actor = *(BYTE **)(batting + 0xb8);
-    settings = ((FF_NativeSingleton)(ff_image + RVA(0x0040bad0u)))();
-    pitch_x = *(float *)(delivery + 0x40);
-    end = (int)*(signed char *)(settings + 0x1c2);
-    hand = actor[0x2cc] != 0;
-    descriptor = *(uint32_t *)(actor + 0xc70);
-    leaving = !descriptor || (*(uint32_t *)(uintptr_t)(descriptor + 0x1c) & 0x1000u) != 0;
-    lines = FF_LbwLineEligible(pitch_x,impact[0],end,hand,leaving);
-    chance = FF_LbwChance(context.contact_pass,lines);
     draw = uneven_random01();
     if (ff_config.log_lbw_decisions) {
         char line[256];
-        snprintf(line,sizeof(line),"LBW: pass=%s, pitch-x=%.4f, impact-x=%.4f, end=%d, left=%u, leave=%d, lines=%s, p=%.3f, U=%.6f, decision=%s.",
-                 context.contact_pass == 1 ? "normal/r0" : "wide/r0.04",
-                 pitch_x,impact[0],end,hand,leaving,lines ? "accepted" : "rejected",
-                 chance,draw,draw < chance ? "OUT" : "NOT OUT");
+        snprintf(line,sizeof(line),"LBW: pass=%s, pitch-x=%.4f, impact-x=%.4f, end=%d, left=%d, leave=%d, lines=%s, p=%.3f, U=%.6f, decision=%s.",
+                 e.contact_pass == 1 ? "normal/r0" : "wide/r0.04",
+                 e.pitch_x,e.impact_x,(int)e.bowling_end,(int)e.left_handed,(int)e.leaving,
+                 e.lines_ok ? "accepted" : "rejected",e.chance,draw,draw < e.chance ? "OUT" : "NOT OUT");
         say(line);
     }
     /* Existing result-2 branch awards LBW; result-1 branch records survival.
      * Both following random calls are replaced by DecisionComplete so this
      * single draw is the complete probability, with native award guards kept. */
-    return draw < chance ? 2 : 1;
+    return draw < e.chance ? 2 : 1;
+}
+
+BOOL FF_LbwFixEnabled(void) {
+    return FF_Status() == 1 && ff_config.lbw_decision_fix && ff_lbw_tls != TLS_OUT_OF_INDEXES;
+}
+
+int __attribute__((cdecl)) FF_EvaluateLbw(void *path, const float *impact, FF_LbwEvaluation *out) {
+    FF_LbwEvaluation e;
+    if (!out || out->size < sizeof(e)) return 0;
+    if (!FF_LbwFixEnabled() ||
+        !lbw_evaluate((FF_LbwNative)(ff_image + RVA(0x005d2c90u)),path,impact,&e)) {
+        const uint32_t size = out->size;
+        memset(out,0,sizeof(e));
+        out->size = size;
+        out->api_version = FF_API_VERSION;
+        return 0;
+    }
+    e.size = out->size;
+    memcpy(out,&e,sizeof(e));
+    return 1;
 }
 
 int __attribute__((cdecl)) FF_LbwDecisionComplete(float native_probability) {
     (void)native_probability;
     return 0;
+}
+
+/* The two umpire rolls. Natively both are replaced by "no umpire error", as
+ * the hook's single draw is already final. When another plugin hooked a roll
+ * first, call it so it sees the roll (Reborn's DRS opens its appeal there),
+ * and return its answer, exactly as when that plugin chains over this one. */
+typedef int (__attribute__((cdecl)) *FF_LbwRoll)(float);
+static int __attribute__((cdecl)) lbw_bad_line_roll(float probability) {
+    FF_LbwRoll through = (FF_LbwRoll)ff_lbw_bad_line_roll_through;
+    return through ? through(probability) : FF_LbwDecisionComplete(probability);
+}
+static int __attribute__((cdecl)) lbw_clear_roll(float probability) {
+    FF_LbwRoll through = (FF_LbwRoll)ff_lbw_clear_roll_through;
+    return through ? through(probability) : FF_LbwDecisionComplete(probability);
 }
 
 int FF_IsAutomaticGroundDiveAction(unsigned action) {
@@ -1232,7 +1314,7 @@ void __attribute__((cdecl)) FF_GroundResponseHook(void *ball, void *surface, flo
     float *velocity, native_vertical, horizontal, adjusted, selected_fraction;
     LONG count;
     char line[256];
-    if (ff_ground_response_original) ff_ground_response_original(ball, surface, impact_time);
+    if (ff_ground_response_through) ((FF_GroundResponse)ff_ground_response_through)(ball, surface, impact_time);
     if (InterlockedCompareExchangePointer((PVOID volatile *)&ff_uneven_ball, NULL, ball) != ball ||
         !readable((BYTE *)ball + 0x2d8, 12)) return;
     selected_fraction = ff_uneven_fraction;
@@ -1449,11 +1531,54 @@ static void add(FF_Patch *patches, size_t *count, BYTE *at, const BYTE *expected
                 const BYTE *replacement, size_t size) {
     FF_Patch *p = &patches[(*count)++];
     p->at = at; p->size = size; memcpy(p->expected, expected, size); memcpy(p->replacement, replacement, size);
+    p->through = NULL; p->chained = NULL; p->chained_owner = NULL;
+}
+/* An E8 call site that may already be hooked by another plugin. The hook
+ * calls *through, which starts at native_through (the native target, or NULL
+ * where the hook replaces the call outright). */
+static void add_chainable_call(FF_Patch *patches, size_t *count, BYTE *image, uint32_t site,
+                               uint32_t target, const void *hook, void **through,
+                               void *native_through) {
+    BYTE expected[5], replacement[5];
+    BYTE *at = image + RVA(site);
+    put_call(expected,at,image+RVA(target));
+    put_call(replacement,at,hook);
+    add(patches,count,at,expected,replacement,sizeof(expected));
+    patches[*count-1].through = through;
+    *through = native_through;
+}
+
+void *FF_ForeignCallTarget(const BYTE *site, const BYTE *image, size_t image_size, HMODULE *owner) {
+    const DWORD executable = PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY;
+    const DWORD lookup = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    MEMORY_BASIC_INFORMATION mbi;
+    HMODULE module = NULL, self = NULL;
+    uint32_t delta;
+    const BYTE *target;
+    if (owner) *owner = NULL;
+    if (!readable(site,5) || site[0] != 0xe8) return NULL;
+    memcpy(&delta,site+1,4);
+    target = (const BYTE *)(uintptr_t)((uint32_t)(uintptr_t)(site+5) + delta);
+    if ((uintptr_t)target - (uintptr_t)image < image_size) return NULL;
+    if (!VirtualQuery(target,&mbi,sizeof(mbi)) || mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE ||
+        !(mbi.Protect & executable) || (mbi.Protect & (PAGE_GUARD|PAGE_NOACCESS))) return NULL;
+    if (!GetModuleHandleExW(lookup,(LPCWSTR)(const void *)target,&module) || !module ||
+        !GetModuleHandleExW(lookup,(LPCWSTR)(const void *)FF_ForeignCallTarget,&self) ||
+        module == self || (const BYTE *)module == image || module == GetModuleHandleW(NULL)) return NULL;
+    if (owner) *owner = module;
+    return (void *)target;
+}
+
+static const char *module_base_name(HMODULE module, char *buffer, DWORD size) {
+    DWORD n = GetModuleFileNameA(module,buffer,size);
+    if (!n || n >= size) return "unknown module";
+    while (n && buffer[n-1] != '\\' && buffer[n-1] != '/') --n;
+    return buffer + n;
 }
 
 BOOL FF_Install(BYTE *image, const FF_Config *config, FF_Log log) {
     FF_Patch patches[80];
-    size_t count = 0, i, writable = 0;
+    size_t count = 0, i, writable = 0, chained = 0;
     BYTE replacement[64], *trampoline = NULL;
     DWORD ignored;
     const BYTE contact[] = {0xe8,0x2f,0xc1,0xff,0xff};
@@ -1471,7 +1596,6 @@ BOOL FF_Install(BYTE *image, const FF_Config *config, FF_Log log) {
     const BYTE collision_accuracy[] = {0xdb,0x44,0x24,0x40,0xc7,0x44,0x24,0x28,0,0,0,0,0xc7,0x44,0x24,0x2c,0,0,0,0,0xd8,0x3d,0xa8,0x70,0x78,0,0xd8,0x7c,0x24,0x08};
     const BYTE arm_divisor[] = {0xb8,0x67,0x66,0x66,0x66,0xf7,0xeb,0xc1,0xfa,0x02,0x8b,0xc2,0xc1,0xe8,0x1f,0x03,0xc2,0x89,0x44,0x24,0x28};
     const BYTE uneven_gate[] = {0xdf,0xe0,0xf6,0xc4,0x05,0x7a,0x0b,0x66,0xc7,0x86,0xd4,0x00,0x00,0x00,0x03,0x00,0x32,0xdb};
-    const BYTE ground_response_call[] = {0xe8,0xd4,0xeb,0xff,0xff};
     const BYTE raw85[] = {0x83,0xff,0x55};
     const BYTE raw81[] = {0x83,0xff,0x51};
     const BYTE raw82[] = {0x83,0xff,0x52};
@@ -1520,7 +1644,6 @@ BOOL FF_Install(BYTE *image, const FF_Config *config, FF_Log log) {
     ff_bye_score_runs = image + RVA(0x005d1020u);
     ff_bye_miss_end = image + RVA(0x005ae130u);
     ff_bye_miss_resume = image + RVA(0x005bdfe0u);
-    ff_ground_response_original = (FF_GroundResponse)(image + RVA(VA_GROUND_RESPONSE));
     ff_action_eligibility_original = (FF_ActionEligibility)(image + RVA(0x005a9bb0u));
     ff_action_reach_original = (FF_ActionReach)(image + RVA(0x005a7490u));
     ff_candidate_append_original = (FF_CandidateAppend)(image + RVA(0x005a2200u));
@@ -1550,11 +1673,9 @@ BOOL FF_Install(BYTE *image, const FF_Config *config, FF_Log log) {
     if (config->batter_transparency >= 0 || config->keeper_transparency >= 0) {
         const BYTE alpha[] = {0x8b,0x0d,0x18,0x14,0x7f,0x00,0x8b,0x15,0x1c,0x14,0x7f,0x00,
                               0x89,0x8e,0x6c,0x10,0x00,0x00,0x89,0x96,0x7c,0x10,0x00,0x00};
-        BYTE expected[5];
-        BYTE *at = image+RVA(VA_PLAYER_DRAW_CALL);
-        put_call(expected,at,image+RVA(VA_PLAYER_DRAW));
-        put_call(replacement,at,player_draw);
-        add(patches,&count,at,expected,replacement,sizeof(expected));
+        BYTE *at;
+        add_chainable_call(patches,&count,image,VA_PLAYER_DRAW_CALL,VA_PLAYER_DRAW,player_draw,
+                           &ff_player_draw_through,image+RVA(VA_PLAYER_DRAW));
         at=image+RVA(VA_PLAYER_ALPHA);
         put_jump(replacement,at,player_alpha_bridge,sizeof(alpha));
         add(patches,&count,at,alpha,replacement,sizeof(alpha));
@@ -1653,25 +1774,25 @@ BOOL FF_Install(BYTE *image, const FF_Config *config, FF_Log log) {
     if (config->uneven_bounce_enabled) {
         put_jump(replacement,image+RVA(VA_UNEVEN_GATE),FF_UnevenBounceGateBridge,sizeof(uneven_gate));
         add(patches,&count,image+RVA(VA_UNEVEN_GATE),uneven_gate,replacement,sizeof(uneven_gate));
-        put_call(replacement,image+RVA(VA_GROUND_RESPONSE_CALL),FF_GroundResponseHook);
-        add(patches,&count,image+RVA(VA_GROUND_RESPONSE_CALL),ground_response_call,replacement,sizeof(ground_response_call));
+        add_chainable_call(patches,&count,image,VA_GROUND_RESPONSE_CALL,VA_GROUND_RESPONSE,
+                           FF_GroundResponseHook,&ff_ground_response_through,
+                           image+RVA(VA_GROUND_RESPONSE));
     }
     if (config->lbw_decision_fix) {
-        const uint32_t sites[] = {VA_LBW_CALL,VA_LBW_FIRST_CONTACT,VA_LBW_SECOND_CONTACT,
-                                  VA_LBW_BAD_LINE_ROLL,VA_LBW_CLEAR_ROLL};
-        const uint32_t targets[] = {0x005d2c90u,0x0044b520u,0x0044b520u,
-                                    0x006f8070u,0x006f8070u};
-        const void *hooks[] = {FF_LbwHook,FF_LbwFirstContact,FF_LbwSecondContact,
-                               FF_LbwDecisionComplete,FF_LbwDecisionComplete};
-        BYTE expected[5];
+        const struct { uint32_t site, target; const void *hook; void **through; void *native; } calls[] = {
+            {VA_LBW_CALL,0x005d2c90u,FF_LbwHook,&ff_lbw_track_through,image+RVA(0x005d2c90u)},
+            {VA_LBW_FIRST_CONTACT,0x0044b520u,FF_LbwFirstContact,&ff_lbw_first_contact_through,
+             image+RVA(0x0044b520u)},
+            {VA_LBW_SECOND_CONTACT,0x0044b520u,FF_LbwSecondContact,&ff_lbw_second_contact_through,
+             image+RVA(0x0044b520u)},
+            {VA_LBW_BAD_LINE_ROLL,0x006f8070u,lbw_bad_line_roll,&ff_lbw_bad_line_roll_through,NULL},
+            {VA_LBW_CLEAR_ROLL,0x006f8070u,lbw_clear_roll,&ff_lbw_clear_roll_through,NULL}
+        };
         ff_lbw_tls = TlsAlloc();
         if (ff_lbw_tls == TLS_OUT_OF_INDEXES) goto fail;
-        for (i=0;i<sizeof(sites)/sizeof(sites[0]);++i) {
-            BYTE *at = image + RVA(sites[i]);
-            put_call(expected,at,image+RVA(targets[i]));
-            put_call(replacement,at,hooks[i]);
-            add(patches,&count,at,expected,replacement,sizeof(expected));
-        }
+        for (i=0;i<sizeof(calls)/sizeof(calls[0]);++i)
+            add_chainable_call(patches,&count,image,calls[i].site,calls[i].target,calls[i].hook,
+                               calls[i].through,calls[i].native);
     }
     if (config->early_byes_enabled) {
         const struct { uint32_t site, target; const void *hook; } calls[] = {
@@ -1679,7 +1800,6 @@ BOOL FF_Install(BYTE *image, const FF_Config *config, FF_Log log) {
             {VA_BYE_RELEASE_CALL,0x0056cee0u,bye_release},
             {VA_BYE_POSSESSION_CALL,0x0059eb10u,bye_possession},
             {VA_BYE_PREPARE_CALL,0x005ce620u,bye_prepare_bridge},
-            {0x0041885eu,0x00596a10u,bye_scoring_tick},
             {0x005b7b65u,0x005af450u,bye_native_throw_tick},
             {0x005af12eu,0x005ad6b0u,bye_throw_target},
             {0x005af4abu,0x005ad6b0u,bye_throw_target},
@@ -1710,6 +1830,9 @@ BOOL FF_Install(BYTE *image, const FF_Config *config, FF_Log log) {
             put_call(replacement,at,calls[i].hook);
             add(patches,&count,at,expected,replacement,sizeof(expected));
         }
+        /* The ball-clock tick, shared with Reborn's DRS and free-hit limit. */
+        add_chainable_call(patches,&count,image,0x0041885eu,0x00596a10u,bye_scoring_tick,
+                           &ff_bye_score_tick_through,image+RVA(0x00596a10u));
         put_jump(replacement,image+RVA(VA_BYE_GATE_TAIL),bye_gate_bridge,sizeof(gate));
         add(patches,&count,image+RVA(VA_BYE_GATE_TAIL),gate,replacement,sizeof(gate));
         put_jump(replacement,image+RVA(VA_BYE_KEEPER_TAKE),bye_keeper_take_bridge,sizeof(take));
@@ -1752,8 +1875,24 @@ BOOL FF_Install(BYTE *image, const FF_Config *config, FF_Log log) {
     }
     if (!count) { InterlockedExchange(&ff_status, 1); say("No fielding patches selected; plugin loaded without code changes."); return TRUE; }
     for (i = 0; i < count; ++i) if (memcmp(patches[i].at, patches[i].expected, patches[i].size)) {
+        FF_Patch *p = &patches[i];
+        /* A call site only: another plugin's module already redirected this
+         * call. Hook over it and call that plugin instead of the native target. */
+        if (p->through && p->size == 5 &&
+            (p->chained = FF_ForeignCallTarget(p->at,image,pe->OptionalHeader.SizeOfImage,
+                                               &p->chained_owner)) != NULL) {
+            char name[MAX_PATH];
+            memcpy(p->expected,p->at,5);
+            ++chained;
+            snprintf(line,sizeof(line),"CHAINED: call at RVA 0x%08lx is already hooked by %s (RVA 0x%08lx there); the FieldingFixes hook calls it instead of the native target.",
+                     (unsigned long)(p->at - image),
+                     module_base_name(p->chained_owner,name,sizeof(name)),
+                     (unsigned long)((BYTE *)p->chained - (BYTE *)p->chained_owner));
+            say(line);
+            continue;
+        }
         snprintf(line,sizeof(line),"NOT APPLIED: incompatible or already-hooked code at RVA 0x%08lx.",
-                 (unsigned long)(patches[i].at - image)); say(line); goto fail;
+                 (unsigned long)(p->at - image)); say(line); goto fail;
     }
     for (i = 0; i < count; ++i) {
         if (!VirtualProtect(patches[i].at, patches[i].size, PAGE_EXECUTE_READWRITE, &patches[i].protection)) goto fail;
@@ -1761,6 +1900,8 @@ BOOL FF_Install(BYTE *image, const FF_Config *config, FF_Log log) {
     }
     ff_accuracy_trampoline = trampoline;
     ff_accuracy_original = (FF_Accuracy)trampoline;
+    /* Publish each chained target before the call that reaches its hook. */
+    for (i = 0; i < count; ++i) if (patches[i].chained) *patches[i].through = patches[i].chained;
     for (i = 0; i < count; ++i) memcpy(patches[i].at, patches[i].replacement, patches[i].size);
     for (i = count; i > 0; --i) {
         FlushInstructionCache(GetCurrentProcess(), patches[i-1].at, patches[i-1].size);
@@ -1807,6 +1948,11 @@ BOOL FF_Install(BYTE *image, const FF_Config *config, FF_Log log) {
     snprintf(line,sizeof(line),"LBW decision fix: %s; ball radii=0/0.04m; pitching>=-0.11m, played-shot impact=[-0.11,+0.11]m; normal+lines=95%%, wide-only+lines=45%%, either contact+rejected lines=1.5%%, no contact=0%%; log=%s.",
              config->lbw_decision_fix?"APPLIED":"disabled/native",config->log_lbw_decisions?"on":"off");
     say(line);
+    if (chained) {
+        snprintf(line,sizeof(line),"Plugin compatibility: %lu call site(s) chained through another plugin's hooks.",
+                 (unsigned long)chained);
+        say(line);
+    }
     InterlockedExchange(&ff_status, 1);
     return TRUE;
 fail:

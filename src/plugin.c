@@ -174,4 +174,6 @@ void InitializeASI(void) {
 LONG GetFieldingFixesStatus(void) { return FF_Status(); }
 DWORD GetFieldingFixesReactionDelayMs(void) { return FF_ReactionDelayMs(); }
 DWORD GetFieldingFixesArmStrengthDivisor(void) { return FF_ArmStrengthDivisor(); }
+DWORD GetFieldingFixesApiVersion(void) { return FF_API_VERSION; }
+BOOL GetFieldingFixesLbwFixEnabled(void) { return FF_LbwFixEnabled(); }
 BOOL WINAPI DllMain(HINSTANCE module,DWORD reason,LPVOID reserved) { (void)reserved; if(reason==DLL_PROCESS_ATTACH){module_self=module;DisableThreadLibraryCalls(module);} return TRUE; }

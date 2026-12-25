@@ -55,6 +55,37 @@ typedef struct FF_Config {
     float bye_hard_limit_ms;
 } FF_Config;
 
+/* Public API for other plugins (exported by name from the ASI, see README).
+ * Bump FF_API_VERSION when an export or FF_LbwEvaluation changes. New fields
+ * are only ever appended; the caller sets size to the size it knows. */
+#define FF_API_VERSION 1
+
+typedef struct FF_LbwEvaluation {
+    uint32_t size;          /* In: sizeof(FF_LbwEvaluation) as the caller knows it. */
+    uint32_t api_version;   /* Out: FF_API_VERSION. */
+    int32_t contact_pass;   /* 0 none, 1 centre line (0 m ball), 2 only the 0.04 m ball. */
+    int32_t pitching_ok;    /* Pitched at or beyond -0.11 m, signed toward off. */
+    int32_t impact_ok;      /* Impact within +/-0.11 m (not waived by a leave). */
+    int32_t leaving;        /* No shot offered: the impact line is waived. */
+    int32_t lines_ok;       /* pitching_ok && (impact_ok || leaving). */
+    int32_t bowling_end;    /* +1 or -1, as the game stores it. */
+    int32_t left_handed;    /* 1 for a left-handed striker. */
+    float pitch_x;          /* World x of the pitching point. */
+    float impact_x;         /* World x of the pad impact. */
+    float chance;           /* Out probability FieldingFixes' umpire would use. */
+} FF_LbwEvaluation;
+
+/* Runs the same tracker call and stump-contact passes as the LBW hook, but
+ * draws no random number and changes no match state. Returns 1 when *out was
+ * filled, 0 when the LBW fix is off, out->size is too small or the call fails. */
+int __attribute__((cdecl)) FF_EvaluateLbw(void *path, const float *impact, FF_LbwEvaluation *out);
+BOOL FF_LbwFixEnabled(void);
+
+/* Current target of an E8 rel32 call at site when it lies in executable
+ * image memory of another loaded module: not the game image and not this
+ * plugin. NULL otherwise. owner receives that module. */
+void *FF_ForeignCallTarget(const BYTE *site, const BYTE *image, size_t image_size, HMODULE *owner);
+
 BOOL FF_Install(BYTE *image, const FF_Config *config, FF_Log log);
 LONG FF_Status(void);
 DWORD FF_ReactionDelayMs(void);
